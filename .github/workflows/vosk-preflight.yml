@@ -24,7 +24,7 @@ jobs:
           { apt-get update
             apt-get install -y --no-install-recommends ca-certificates curl unzip python3 libfst-tools libngram-tools
             dpkg-query -W 'libfst*' 'libngram*'
-            for cmd in fstinfo fstconvert fstsymbols farcompilestrings ngramcount ngrammake ngrammerge ngraminfo; do command -v "$cmd"; done
+            for cmd in fstinfo fstconvert fstsymbols farcompilestrings ngramcount ngrammake ngrammerge ngraminfo ngramprint ngramread fstprint; do command -v "$cmd"; done
             find /usr/lib -iname '*ngram*.so*' -print
             plugin="$(find /usr/lib -name libfstngram.so.8 -print -quit)"
             test -n "$plugin" && test -f "$plugin"
@@ -33,7 +33,7 @@ jobs:
             ls -l /tmp/vosk-fst-plugins/ngram-fst.so
             ldd /tmp/vosk-fst-plugins/ngram-fst.so
           } 2>&1 | tee report/01-tools.log
-      - name: Download exact original model and inspect graph
+      - name: Inspect original graph and normalize working copy
         run: |
           set -euo pipefail
           mkdir -p work report
@@ -48,23 +48,90 @@ jobs:
             export LD_LIBRARY_PATH="/tmp/vosk-fst-plugins${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             fstinfo "$G"
             fstconvert --fst_type=vector "$G" work/generic.fst
-            fstsymbols --save_osymbols=work/words.txt work/generic.fst work/generic-copy.fst
-            ngraminfo work/generic.fst | tee report/02-generic-ngram.txt
-            python3 - <<'PY'
-          from collections import defaultdict
+            ngraminfo work/generic.fst | tee report/02-original-ngram.txt
+            # OpenFst's text export aliases both boundary names to </s>. Read the
+            # exact embedded symbol table from the original binary instead.
+            python3 - "$G" <<'PYCODE'
+          import struct, sys
           from pathlib import Path
-          table = defaultdict(list)
-          for line in Path('work/words.txt').read_text().splitlines():
-              word, ident = line.rsplit(maxsplit=1)
-              table[int(ident)].append(word)
-          aliases = {i: ws for i, ws in table.items() if len(ws) > 1}
-          print('Exported IDs:', len(table), 'aliases:', aliases)
-          print('Sentence symbols:', [(i, w) for i, ws in table.items() for w in ws if w in ('<s>', '</s>')])
-          if any(set(ws) != {'<s>', '</s>'} for ws in aliases.values()):
-              raise SystemExit('Unexpected duplicate word ID')
-          # Do not silently renumber or drop sentence boundary symbols.
-          # Try the original exported table as-is; any incompatibility is a diagnostic failure.
-          PY
+          from collections import defaultdict
+          with open(sys.argv[1], 'rb') as f:
+              def read(fmt):
+                  n = struct.calcsize('<'+fmt)
+                  return struct.unpack('<'+fmt, f.read(n))[0]
+              def string():
+                  return f.read(read('i')).decode('utf-8')
+              assert read('i') == 2125659606
+              typ, arc = string(), string()
+              version, flags = read('i'), read('I')
+              for fmt in ('Q','q','q','q'): read(fmt)
+              def symbols():
+                  assert read('i') == 2125658996
+                  name, available, count = string(), read('q'), read('q')
+                  result = {}
+                  for _ in range(count):
+                      w, i = string(), read('q')
+                      assert w not in result, 'Duplicate symbol name'
+                      result[w] = i
+                  return result
+              assert flags & 3 == 3
+              original = symbols()
+              assert original == symbols(), 'Input/output symbol maps differ'
+          assert original['<eps>'] == 0
+          assert original['<s>'] == original['</s>'] == 223400
+          byid = defaultdict(list)
+          for w, i in original.items(): byid[i].append(w)
+          assert {i: set(ws) for i, ws in byid.items() if len(ws)>1} == {223400: {'<s>','</s>'}}
+          assert 223399 not in byid
+          # In OpenGRM sentence start/end are represented structurally, not as word arcs.
+          # Verify neither boundary ID is an actual arc label before changing the table.
+          Path('work/words-original.txt').write_text(''.join(f'{w} {i}\n' for w,i in original.items()), encoding='utf-8')
+          fixed = dict(original)
+          fixed['<s>'] = 223399
+          assert len(set(fixed.values())) == len(fixed)
+          Path('work/words.txt').write_text(''.join(f'{w} {i}\n' for w,i in sorted(fixed.items(), key=lambda x:x[1])), encoding='utf-8')
+          print('Original symbols:', len(original), 'Unique corrected symbols:', len(fixed))
+          print('Working symbol table: <s> 223399, </s> 223400; all other IDs unchanged.')
+          PYCODE
+            fstprint --numeric=true work/generic.fst work/original-arcs.txt
+            python3 - <<'PYCODE'
+          from pathlib import Path
+          labels = set()
+          with open('work/original-arcs.txt') as f:
+              for line in f:
+                  fields = line.split()
+                  if len(fields) >= 4:
+                      labels.update(map(int, fields[2:4]))
+          assert labels.isdisjoint({223399,223400}), 'Boundary IDs appear on actual arcs: cannot safely separate'
+          Path('work/original-labels.txt').write_text('\n'.join(map(str,sorted(labels)))+'\n')
+          print('Original arc labels:', len(labels), '; both boundary IDs absent from arcs.')
+          PYCODE
+            fstsymbols --isymbols=work/words.txt --osymbols=work/words.txt work/generic.fst work/generic-fixed.fst
+            ngramprint --ARPA=true work/generic-fixed.fst work/generic.arpa
+            ngramread --ARPA=true --epsilon_symbol='<eps>' --symbols=work/words.txt --renormalize_arpa=true work/generic.arpa work/generic-normalized.fst
+            ngraminfo work/generic-normalized.fst | tee report/02-generic-ngram.txt
+            fstsymbols --save_osymbols=work/normalized-words.txt work/generic-normalized.fst work/normalized-copy.fst
+            fstprint --numeric=true work/generic-normalized.fst work/normalized-arcs.txt
+            python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          def table(path):
+              return {w:int(i) for w,i in (line.rsplit(maxsplit=1) for line in Path(path).read_text().splitlines())}
+          expected = table('work/words.txt')
+          actual = table('work/normalized-words.txt')
+          assert actual == expected, 'Normalized model symbol table differs from working table'
+          labels = set()
+          with open('work/normalized-arcs.txt') as f:
+              for line in f:
+                  fields = line.split()
+                  if len(fields) >= 4: labels.update(map(int, fields[2:4]))
+          assert labels == set(map(int, Path('work/original-labels.txt').read_text().split())), 'Normalization altered the set of actual word labels'
+          info = Path('report/02-generic-ngram.txt').read_text()
+          for field in ('well[- ]formed','normalized'):
+              assert re.search(rf'^{field}\s+y\s*$', info, re.M), f'Normalization check failed: {field}'
+          print('Normalized working graph passed symbol, arc-label and normalization checks.')
+          PYCODE
           } 2>&1 | tee report/02-original.log
       - name: Test real model interpolation with synthetic non-DSLV text
         run: |
@@ -73,14 +140,15 @@ jobs:
           {
             # Independently authored general German text; no private or DSLV data.
             printf '%s\n' 'ich bin hier' 'das ist gut' 'ich bin heute hier' 'das ist nicht gut' 'ich bin morgen hier' 'heute ist das gut' > work/synthetic.txt
-            farcompilestrings --fst_type=compact --symbols=work/words.txt --keep_symbols=true work/synthetic.txt work/domain.far
+            farcompilestrings --fst_type=vector --entry_type=line --token_type=symbol --symbols=work/words.txt --keep_symbols=true work/synthetic.txt work/domain.far
             ngramcount --order=3 work/domain.far work/counts.fst
             ngrammake --method=witten_bell --check_consistency=true work/counts.fst work/domain.fst
             ngraminfo work/domain.fst | tee report/03-domain-ngram.txt
-            ngrammerge --method=model_merge --normalize=true --check_consistency=true --alpha=0.9 --beta=0.1 --ofile=work/merged.fst work/generic.fst work/domain.fst
+            ngrammerge --method=model_merge --normalize=true --check_consistency=true --alpha=0.9 --beta=0.1 --ofile=work/merged.fst work/generic-normalized.fst work/domain.fst
             ngraminfo work/merged.fst | tee report/04-merged-ngram.txt
             fstconvert --fst_type=ngram work/merged.fst work/Gr.synthetic.fst
             fstinfo work/Gr.synthetic.fst
+            fstprint --numeric=true work/Gr.synthetic.fst work/merged-arcs.txt
             fstsymbols --save_osymbols=work/merged-words.txt work/Gr.synthetic.fst work/merged-copy.fst
             python3 - <<'PY'
           from pathlib import Path
@@ -93,6 +161,12 @@ jobs:
                       result[w] = int(i)
               return result
           assert table('work/words.txt') == table('work/merged-words.txt'), 'Ordinary word IDs changed'
+          labels = set()
+          with open('work/merged-arcs.txt') as f:
+              for line in f:
+                  fields = line.split()
+                  if len(fields) >= 4: labels.update(map(int, fields[2:4]))
+          assert labels == set(map(int, Path('work/original-labels.txt').read_text().split())), 'Merged graph changed actual word-label coverage'
           # Require explicitly affirmative OpenGRM topology and normalization reports.
           for name in ('02-generic-ngram.txt','03-domain-ngram.txt','04-merged-ngram.txt'):
               info = Path('report', name).read_text()
