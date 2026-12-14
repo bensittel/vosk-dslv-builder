@@ -1,0 +1,103 @@
+name: Vosk model preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install OpenFst and OpenGRM
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          mkdir -p report
+          { apt-get update
+            apt-get install -y --no-install-recommends ca-certificates curl unzip python3 libfst-tools libngram-tools
+            dpkg-query -W 'libfst*' 'libngram*'
+            for cmd in fstinfo fstconvert fstsymbols farcompilestrings ngramcount ngrammake ngrammerge ngraminfo; do command -v "$cmd"; done
+            find /usr/lib -iname '*ngram*.so*' -print
+          } 2>&1 | tee report/01-tools.log
+      - name: Download exact original model and inspect graph
+        run: |
+          set -euo pipefail
+          mkdir -p work report
+          {
+            curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 \
+              https://alphacephei.com/vosk/models/vosk-model-small-de-0.15.zip -o work/original.zip
+            echo 'b7e53c90b1f0a38456f4cd62b366ecd58803cd97cd42b06438e2c131713d5e43  work/original.zip' | sha256sum -c -
+            unzip -q work/original.zip -d work
+            G=work/vosk-model-small-de-0.15/graph/Gr.fst
+            test -s "$G"
+            # Dynamically loaded ngram FST plugin, if distributed separately.
+            export LD_LIBRARY_PATH="$(find /usr/lib -type d -name fst | paste -sd: -):${LD_LIBRARY_PATH:-}"
+            fstinfo "$G"
+            fstconvert --fst_type=vector "$G" work/generic.fst
+            fstsymbols --save_osymbols=work/words.txt work/generic.fst work/generic-copy.fst
+            ngraminfo work/generic.fst | tee report/02-generic-ngram.txt
+            python3 - <<'PY'
+          from collections import defaultdict
+          from pathlib import Path
+          table = defaultdict(list)
+          for line in Path('work/words.txt').read_text().splitlines():
+              word, ident = line.rsplit(maxsplit=1)
+              table[int(ident)].append(word)
+          aliases = {i: ws for i, ws in table.items() if len(ws) > 1}
+          print('Exported IDs:', len(table), 'aliases:', aliases)
+          print('Sentence symbols:', [(i, w) for i, ws in table.items() for w in ws if w in ('<s>', '</s>')])
+          if any(set(ws) != {'<s>', '</s>'} for ws in aliases.values()):
+              raise SystemExit('Unexpected duplicate word ID')
+          # Do not silently renumber or drop sentence boundary symbols.
+          # Try the original exported table as-is; any incompatibility is a diagnostic failure.
+          PY
+          } 2>&1 | tee report/02-original.log
+      - name: Test real model interpolation with synthetic non-DSLV text
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$(find /usr/lib -type d -name fst | paste -sd: -):${LD_LIBRARY_PATH:-}"
+          {
+            # Independently authored general German text; no private or DSLV data.
+            printf '%s\n' 'ich bin hier' 'das ist gut' 'ich bin heute hier' 'das ist nicht gut' 'ich bin morgen hier' 'heute ist das gut' > work/synthetic.txt
+            farcompilestrings --fst_type=compact --symbols=work/words.txt --keep_symbols=true work/synthetic.txt work/domain.far
+            ngramcount --order=3 work/domain.far work/counts.fst
+            ngrammake --method=witten_bell --check_consistency=true work/counts.fst work/domain.fst
+            ngraminfo work/domain.fst | tee report/03-domain-ngram.txt
+            ngrammerge --method=model_merge --normalize=true --check_consistency=true --alpha=0.9 --beta=0.1 --ofile=work/merged.fst work/generic.fst work/domain.fst
+            ngraminfo work/merged.fst | tee report/04-merged-ngram.txt
+            fstconvert --fst_type=ngram work/merged.fst work/Gr.synthetic.fst
+            fstinfo work/Gr.synthetic.fst
+            fstsymbols --save_osymbols=work/merged-words.txt work/Gr.synthetic.fst work/merged-copy.fst
+            python3 - <<'PY'
+          from pathlib import Path
+          import re
+          def table(file):
+              result = {}
+              for line in Path(file).read_text().splitlines():
+                  w, i = line.rsplit(maxsplit=1)
+                  if w not in ('<s>', '</s>'):
+                      result[w] = int(i)
+              return result
+          assert table('work/words.txt') == table('work/merged-words.txt'), 'Ordinary word IDs changed'
+          # Require explicitly affirmative OpenGRM topology and normalization reports.
+          for name in ('02-generic-ngram.txt','03-domain-ngram.txt','04-merged-ngram.txt'):
+              info = Path('report', name).read_text()
+              for field in ('well[- ]formed', 'normalized'):
+                  if not re.search(rf'{field}\s*[:=]?\s*(?:y(?:es)?|true|1)\b', info, re.I):
+                      raise SystemExit(f'{name}: could not confirm {field}; review log')
+          Path('report/RESULT.txt').write_text('Experimental synthetic merge completed; ordinary symbol IDs match exported original. Native Vosk loading, vocabulary reachability, sentence-boundary semantics and browser compatibility still need testing. No DSLV model built.\n')
+          print(Path('report/RESULT.txt').read_text())
+          PY
+          } 2>&1 | tee report/03-merge.log
+      - name: Upload diagnostic logs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vosk-preflight-report
+          path: report/
+          retention-days: 7
+          if-no-files-found: warn
