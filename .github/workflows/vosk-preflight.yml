@@ -1,6 +1,10 @@
 name: Vosk model preflight
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/vosk-preflight.yml'
 permissions:
   contents: read
 jobs:
@@ -22,6 +26,12 @@ jobs:
             dpkg-query -W 'libfst*' 'libngram*'
             for cmd in fstinfo fstconvert fstsymbols farcompilestrings ngramcount ngrammake ngrammerge ngraminfo; do command -v "$cmd"; done
             find /usr/lib -iname '*ngram*.so*' -print
+            plugin="$(find /usr/lib -name libfstngram.so.8 -print -quit)"
+            test -n "$plugin" && test -f "$plugin"
+            mkdir -p /tmp/vosk-fst-plugins
+            ln -sfn "$(readlink -f "$plugin")" /tmp/vosk-fst-plugins/ngram-fst.so
+            ls -l /tmp/vosk-fst-plugins/ngram-fst.so
+            ldd /tmp/vosk-fst-plugins/ngram-fst.so
           } 2>&1 | tee report/01-tools.log
       - name: Download exact original model and inspect graph
         run: |
@@ -35,7 +45,7 @@ jobs:
             G=work/vosk-model-small-de-0.15/graph/Gr.fst
             test -s "$G"
             # Dynamically loaded ngram FST plugin, if distributed separately.
-            export LD_LIBRARY_PATH="$(find /usr/lib -type d -name fst | paste -sd: -):${LD_LIBRARY_PATH:-}"
+            export LD_LIBRARY_PATH="/tmp/vosk-fst-plugins${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             fstinfo "$G"
             fstconvert --fst_type=vector "$G" work/generic.fst
             fstsymbols --save_osymbols=work/words.txt work/generic.fst work/generic-copy.fst
@@ -59,7 +69,7 @@ jobs:
       - name: Test real model interpolation with synthetic non-DSLV text
         run: |
           set -euo pipefail
-          export LD_LIBRARY_PATH="$(find /usr/lib -type d -name fst | paste -sd: -):${LD_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="/tmp/vosk-fst-plugins${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           {
             # Independently authored general German text; no private or DSLV data.
             printf '%s\n' 'ich bin hier' 'das ist gut' 'ich bin heute hier' 'das ist nicht gut' 'ich bin morgen hier' 'heute ist das gut' > work/synthetic.txt
